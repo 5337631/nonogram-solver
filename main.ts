@@ -9,9 +9,13 @@
 //      a fixed point, a contradiction, or a complete grid.
 //   3. Probing: for each unknown cell, try both values with propagation; a
 //      value that contradicts is ruled out, and every cell the two trials
-//      agree on is forced. Passes repeat until no cell is fixed. This is
-//      what cracks the puzzles that line solving alone leaves almost
-//      untouched (on puzzles where it fixes nothing, search nodes skip it).
+//      agree on is forced. Passes repeat while each pass still moves the
+//      grid (a pass that fixes < 0.5% of the unknown cells ends probing:
+//      on puzzles where probing is unproductive, re-scanning every cell
+//      costs thousands of trials for a dozen fixes, and the search below
+//      cracks those cheaper). This is what cracks the puzzles that line
+//      solving alone leaves almost untouched (on puzzles where it fixes
+//      nothing, search nodes skip it).
 //   4. Search: depth-first search with deterministic node/trial budgets (no
 //      clock is read anywhere). Belief propagation (loopy BP over the row /
 //      column factors, exact cavity marginals per line by weighted
@@ -87,9 +91,22 @@ class Solver {
   lsEmptyPref: Int32Array;
   lsFillMark: Int32Array;
   lsCanEmpty: Uint8Array;
+  // Per-clue minimum lengths for DP range trimming: lsS[j] is the shortest
+  // span of the first j blocks (blocks + separators), lsR[j] of blocks
+  // j..k-1. Sized maxClue + 1.
+  lsS: Int32Array;
+  lsR: Int32Array;
   // Set when the root probe fixes (almost) nothing: probing is useless on
   // this puzzle, so search nodes skip it and spend the trials on branching.
   probeWeak: boolean = false;
+  // Consecutive search-node probes that fixed almost nothing. After three
+  // in a row the routine probe is paused for the next 100 nodes, then
+  // re-tested: root-probe weakness does not predict search-probe weakness,
+  // and probes that fix nothing near the root can still fix cells deeper
+  // in the tree, so the pause is a cooldown, never a permanent switch-off.
+  // A probe that fixes cells resets the count.
+  staleProbes: number = 0;
+  probeOffUntil: number = 0;
   // Belief-propagation state: per-cell messages from rows / columns and the
   // combined belief P(cell filled). Guides branching; correctness never
   // depends on it (search backtracks), so staleness after backtracking is
@@ -102,6 +119,8 @@ class Solver {
   bpW: Float64Array;
   bpW2: Float64Array;
   bpOut: Float64Array;
+  bpProd: Float64Array;
+  bpDiff: Float64Array;
   bpUnknown: number = -1;
   bpSweepsLeft: number;
   bpDensity: number;
@@ -122,6 +141,8 @@ class Solver {
     this.lsEmptyPref = new Int32Array(maxLine + 1);
     this.lsFillMark = new Int32Array(maxLine + 1);
     this.lsCanEmpty = new Uint8Array(maxLine);
+    this.lsS = new Int32Array(maxClue + 1);
+    this.lsR = new Int32Array(maxClue + 1);
     const nCells = p.width * p.height;
     this.bpR = new Float64Array(nCells);
     this.bpC = new Float64Array(nCells);
@@ -131,6 +152,11 @@ class Solver {
     this.bpW = new Float64Array(maxLine);
     this.bpW2 = new Float64Array(maxLine + 1);
     this.bpOut = new Float64Array(maxLine);
+    // Per-block start products for lineCavity: prod[j * (maxLine + 1) + s]
+    // is the product of w[s .. s + clue[j] - 1]. Difference array for the
+    // filled-marginal range adds.
+    this.bpProd = new Float64Array((maxClue + 1) * (maxLine + 1));
+    this.bpDiff = new Float64Array(maxLine + 1);
     this.bpSweepsLeft = 2000;
     let filled = 0;
     for (const c of [...p.rows, ...p.cols]) for (const b of c) filled += b;
@@ -172,59 +198,73 @@ class Solver {
     const stride = k + 1;
     const pref = this.pref;
     const suf = this.suf;
+    // Prefix EMPTY counts, computed once up front: a block [a, b) holds no
+    // EMPTY cell exactly when emptyPref[b] - emptyPref[a] === 0, so every
+    // block-feasibility test below is O(1) instead of scanning the block.
+    const emptyPref = this.lsEmptyPref;
+    emptyPref[0] = 0;
+    for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (line[i] === EMPTY ? 1 : 0);
+    // Minimum spans: S[j] = shortest length of the first j blocks
+    // (blocks + the separators between them); R[j] = shortest length of
+    // blocks j..k-1. pref[i][j] is 0 for i < S[j] and suf[i][j] is 0 for
+    // i > n - R[j], so those triangular corners are never computed (the
+    // tables start zero-filled, which is exactly their value there).
+    const S = this.lsS;
+    const R = this.lsR;
+    // (j blocks need j - 1 separators between them, not j: S[1] is just
+    // clue[0], R[k-1] just clue[k-1].)
+    S[0] = 0;
+    for (let j = 1; j <= k; j++) S[j] = S[j - 1] + clue[j - 1] + (j > 1 ? 1 : 0);
+    R[k] = 0;
+    for (let j = k - 1; j >= 0; j--) R[j] = R[j + 1] + clue[j] + (j < k - 1 ? 1 : 0);
     pref.fill(0);
     suf.fill(0);
     pref[0] = 1;
     for (let i = 1; i <= n; i++) {
       pref[i * stride] = line[i - 1] !== FILLED && pref[(i - 1) * stride] ? 1 : 0;
-      for (let j = 1; j <= k; j++) {
+    }
+    for (let j = 1; j <= k; j++) {
+      const b = clue[j - 1];
+      for (let i = S[j]; i <= n; i++) {
+        const li = line[i - 1];
+        const base = i * stride;
+        const prevBase = (i - 1) * stride;
         let v = 0;
-        if (pref[(i - 1) * stride + j] && line[i - 1] !== FILLED) {
+        if (li !== FILLED && pref[prevBase + j]) {
           v = 1;
-        } else {
-          const b = clue[j - 1];
-          if (i >= b) {
-            let ok = 1;
-            for (let t = i - b; t < i; t++) {
-              if (line[t] === EMPTY) { ok = 0; break; }
-            }
-            if (ok && (i - b - 1 < 0 || line[i - b - 1] !== FILLED)) {
-              if (i - b - 1 < 0) {
-                if (j - 1 === 0) v = 1;
-              } else if (pref[(i - b - 1) * stride + (j - 1)]) {
-                v = 1;
-              }
-            }
+        } else if (i >= b && emptyPref[i] - emptyPref[i - b] === 0) {
+          const st = i - b;
+          if (st === 0) {
+            if (j === 1) v = 1;
+          } else if (line[st - 1] !== FILLED && pref[(st - 1) * stride + j - 1]) {
+            v = 1;
           }
         }
-        pref[i * stride + j] = v;
+        pref[base + j] = v;
       }
     }
     if (!pref[n * stride + k]) return false;
     suf[n * stride + k] = 1;
     for (let i = n - 1; i >= 0; i--) {
       suf[i * stride + k] = line[i] !== FILLED && suf[(i + 1) * stride + k] ? 1 : 0;
-      for (let j = k - 1; j >= 0; j--) {
+    }
+    for (let j = k - 1; j >= 0; j--) {
+      const b = clue[j];
+      for (let i = n - R[j]; i >= 0; i--) {
+        const li = line[i];
+        const base = i * stride;
+        const nextBase = (i + 1) * stride;
         let v = 0;
-        if (suf[(i + 1) * stride + j] && line[i] !== FILLED) {
+        if (li !== FILLED && suf[nextBase + j]) {
           v = 1;
-        } else {
-          const b = clue[j];
-          if (i + b <= n) {
-            let ok = 1;
-            for (let t = i; t < i + b; t++) {
-              if (line[t] === EMPTY) { ok = 0; break; }
-            }
-            if (ok && (i + b >= n || line[i + b] !== FILLED)) {
-              if (i + b >= n) {
-                if (j + 1 === k) v = 1;
-              } else if (suf[(i + b + 1) * stride + j + 1]) {
-                v = 1;
-              }
-            }
+        } else if (i + b <= n && emptyPref[i + b] - emptyPref[i] === 0) {
+          if (i + b >= n) {
+            if (j + 1 === k) v = 1;
+          } else if (line[i + b] !== FILLED && suf[(i + b + 1) * stride + j + 1]) {
+            v = 1;
           }
         }
-        suf[i * stride + j] = v;
+        suf[base + j] = v;
       }
     }
     for (let p = 0; p < n; p++) {
@@ -240,26 +280,23 @@ class Solver {
     }
     // canFilled via difference marks: for every block and every start that
     // can host it, mark the covered range; a cell is fillable exactly when
-    // some block covers it. Prefix EMPTY counts make the block check O(1).
-    const emptyPref = this.lsEmptyPref;
+    // some block covers it. (emptyPref already computed above.)
     const fillMark = this.lsFillMark;
-    emptyPref[0] = 0;
-    for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (line[i] === EMPTY ? 1 : 0);
     fillMark.fill(0, 0, n + 1);
     for (let j = 0; j < k; j++) {
       const b = clue[j];
-      for (let s = 0; s + b <= n; s++) {
-        if (emptyPref[s + b] - emptyPref[s] !== 0) continue;
-        if (s > 0 && line[s - 1] === FILLED) continue;
-        if (s + b < n && line[s + b] === FILLED) continue;
-        if (s === 0) {
+      for (let st = 0; st + b <= n; st++) {
+        if (emptyPref[st + b] - emptyPref[st] !== 0) continue;
+        if (st > 0 && line[st - 1] === FILLED) continue;
+        if (st + b < n && line[st + b] === FILLED) continue;
+        if (st === 0) {
           if (j !== 0) continue;
-        } else if (!pref[(s - 1) * stride + j]) {
+        } else if (!pref[(st - 1) * stride + j]) {
           continue;
         }
-        if (!suf[(s + b) * stride + j + 1]) continue;
-        fillMark[s]++;
-        fillMark[s + b]--;
+        if (!suf[(st + b) * stride + j + 1]) continue;
+        fillMark[st]++;
+        fillMark[st + b]--;
       }
     }
     let run = 0;
@@ -280,28 +317,29 @@ class Solver {
     const k = clue.length;
     const stride = k + 1;
     const cnt = this.cnt;
+    const emptyPref = this.lsEmptyPref;
+    emptyPref[0] = 0;
+    for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (line[i] === EMPTY ? 1 : 0);
     cnt.fill(0);
     cnt[0] = 1;
     for (let i = 1; i <= n; i++) {
-      cnt[i * stride] = line[i - 1] !== FILLED ? cnt[(i - 1) * stride] : 0;
+      const li = line[i - 1];
+      const base = i * stride;
+      const prevBase = (i - 1) * stride;
+      cnt[base] = li !== FILLED ? cnt[prevBase] : 0;
       for (let j = 1; j <= k; j++) {
         let v = 0;
-        if (line[i - 1] !== FILLED) v += cnt[(i - 1) * stride + j];
+        if (li !== FILLED) v += cnt[prevBase + j];
         const b = clue[j - 1];
-        if (i >= b) {
-          let ok = 1;
-          for (let t = i - b; t < i; t++) {
-            if (line[t] === EMPTY) { ok = 0; break; }
-          }
-          if (ok && (i - b - 1 < 0 || line[i - b - 1] !== FILLED)) {
-            if (i - b - 1 < 0) {
-              if (j - 1 === 0) v += 1;
-            } else {
-              v += cnt[(i - b - 1) * stride + j - 1];
-            }
+        if (i >= b && emptyPref[i] - emptyPref[i - b] === 0) {
+          const st = i - b;
+          if (st === 0) {
+            if (j === 1) v += 1;
+          } else if (line[st - 1] !== FILLED) {
+            v += cnt[(st - 1) * stride + j - 1];
           }
         }
-        cnt[i * stride + j] = v > cap ? cap : v;
+        cnt[base + j] = v > cap ? cap : v;
       }
     }
     return cnt[n * stride + k];
@@ -321,10 +359,20 @@ class Solver {
     const bwd = this.bpBwd;
     fwd.fill(0);
     bwd.fill(0);
-    // Prefix products of w, so any block's weight is one division.
+    // Prefix products of w, so every block's weight is one division.
     const wpref = this.bpW2;
     wpref[0] = 1;
     for (let i = 0; i < n; i++) wpref[i + 1] = wpref[i] * w[i];
+    // prod[j * (n + 1) + s]: product of w[s .. s + clue[j] - 1], computed
+    // once per (block, start); the forward/backward passes and the marginal
+    // loop below all read it instead of dividing prefix products again.
+    const prod = this.bpProd;
+    const pw = n + 1;
+    for (let j = 0; j < k; j++) {
+      const b = clue[j];
+      const row = j * pw;
+      for (let st = 0; st + b <= n; st++) prod[row + st] = wpref[st + b] / wpref[st];
+    }
     fwd[0] = 1;
     for (let i = 1; i <= n; i++) {
       fwd[i * stride] = fwd[(i - 1) * stride] * (1 - w[i - 1]);
@@ -332,10 +380,10 @@ class Solver {
         let v = fwd[(i - 1) * stride + j] * (1 - w[i - 1]);
         const b = clue[j - 1];
         if (i >= b) {
-          const prod = wpref[i] / wpref[i - b];
-          const sep = i - b - 1 < 0 ? 1 : 1 - w[i - b - 1];
-          const prev = i - b - 1 < 0 ? (j - 1 === 0 ? 1 : 0) : fwd[(i - b - 1) * stride + j - 1];
-          v += prev * sep * prod;
+          const st = i - b;
+          const sep = st === 0 ? 1 : 1 - w[st - 1];
+          const prev = st === 0 ? (j === 1 ? 1 : 0) : fwd[(st - 1) * stride + j - 1];
+          v += prev * sep * prod[(j - 1) * pw + st];
         }
         fwd[i * stride + j] = v;
       }
@@ -349,31 +397,41 @@ class Solver {
         let v = bwd[(i + 1) * stride + j] * (1 - w[i]);
         const b = clue[j];
         if (i + b <= n) {
-          const prod = wpref[i + b] / wpref[i];
           const sep = i + b >= n ? 1 : 1 - w[i + b];
           const next = i + b >= n ? (j + 1 === k ? 1 : 0) : bwd[(i + b + 1) * stride + j + 1];
-          v += next * sep * prod;
+          v += next * sep * prod[j * pw + i];
         }
         bwd[i * stride + j] = v;
       }
     }
-    for (let p = 0; p < n; p++) {
-      let bp = 0;
-      for (let j = 0; j <= k; j++) bp += fwd[p * stride + j] * bwd[(p + 1) * stride + j];
-      let fp = 0;
-      for (let j = 0; j < k; j++) {
-        const b = clue[j];
-        for (let s = p - b + 1; s <= p; s++) {
-          if (s < 0 || s + b > n) continue;
-          const prod = wpref[s + b] / wpref[s];
-          const sepL = s === 0 ? 1 : 1 - w[s - 1];
-          const prev = s === 0 ? (j === 0 ? 1 : 0) : fwd[(s - 1) * stride + j];
-          const sepR = s + b >= n ? 1 : 1 - w[s + b];
-          const next = s + b >= n ? (j + 1 === k ? 1 : 0) : bwd[(s + b + 1) * stride + j + 1];
-          fp += prev * sepL * prod * sepR * next;
+    // Filled marginals via range adds: a placement of block j at start st
+    // contributes the same value C(j, st) to every cell it covers, so add C
+    // to a difference array at st and subtract it at st + b, then prefix-sum
+    // once. This is O(n * k) instead of O(n * k * block length).
+    const diff = this.bpDiff;
+    diff.fill(0, 0, n + 1);
+    for (let j = 0; j < k; j++) {
+      const b = clue[j];
+      const row = j * pw;
+      for (let st = 0; st + b <= n; st++) {
+        const sepL = st === 0 ? 1 : 1 - w[st - 1];
+        const prev = st === 0 ? (j === 0 ? 1 : 0) : fwd[(st - 1) * stride + j];
+        if (prev === 0) continue;
+        const sepR = st + b >= n ? 1 : 1 - w[st + b];
+        const next = st + b >= n ? (j + 1 === k ? 1 : 0) : bwd[(st + b + 1) * stride + j + 1];
+        const c = prev * sepL * prod[row + st] * sepR * next;
+        if (c !== 0) {
+          diff[st] += c;
+          diff[st + b] -= c;
         }
       }
-      const ap = fp / w[p];
+    }
+    let run = 0;
+    for (let p = 0; p < n; p++) {
+      run += diff[p];
+      let bp = 0;
+      for (let j = 0; j <= k; j++) bp += fwd[p * stride + j] * bwd[(p + 1) * stride + j];
+      const ap = run / w[p];
       out[p] = ap / (ap + bp);
     }
     return true;
@@ -392,12 +450,21 @@ class Solver {
       this.bpSweepsLeft--;
       let maxCh = 0;
       for (let y = 0; y < height; y++) {
+        let unk = 0;
         for (let x = 0; x < width; x++) {
           const i = y * width + x;
           const g = s.cells[i];
+          if (g === UNKNOWN) unk++;
           this.bpW[x] = g === FILLED ? 0.9999 : g === EMPTY ? 0.0001 : clamp(this.bpC[i]);
         }
-        if (!this.lineCavity(this.bpW, width, this.p.rows[y], this.bpOut)) return;
+        if (unk === 0) {
+          // Fully known row: cavity marginals are the clamped weights
+          // themselves (see note above), so the DP is skipped and the
+          // row's message update reads bpW directly.
+          for (let x = 0; x < width; x++) this.bpOut[x] = this.bpW[x];
+        } else if (!this.lineCavity(this.bpW, width, this.p.rows[y], this.bpOut)) {
+          return;
+        }
         for (let x = 0; x < width; x++) {
           const i = y * width + x;
           const nv = 0.5 * this.bpR[i] + 0.5 * clamp(this.bpOut[x]);
@@ -407,12 +474,18 @@ class Solver {
         }
       }
       for (let x = 0; x < width; x++) {
+        let unk = 0;
         for (let y = 0; y < height; y++) {
           const i = y * width + x;
           const g = s.cells[i];
+          if (g === UNKNOWN) unk++;
           this.bpW[y] = g === FILLED ? 0.9999 : g === EMPTY ? 0.0001 : clamp(this.bpR[i]);
         }
-        if (!this.lineCavity(this.bpW, height, this.p.cols[x], this.bpOut)) return;
+        if (unk === 0) {
+          for (let y = 0; y < height; y++) this.bpOut[y] = this.bpW[y];
+        } else if (!this.lineCavity(this.bpW, height, this.p.cols[x], this.bpOut)) {
+          return;
+        }
         for (let y = 0; y < height; y++) {
           const i = y * width + x;
           const nv = 0.5 * this.bpC[i] + 0.5 * clamp(this.bpOut[y]);
@@ -578,6 +651,11 @@ class Solver {
     const changedB: number[] = [];
     for (;;) {
       let fixed = 0;
+      // Unknown cells at this pass's start: the gate below stops probing
+      // when a full pass barely moves the grid (a near-zero drop over
+      // thousands of trials means probing is useless on this puzzle and the
+      // search should take over instead of re-scanning every cell).
+      const unk0 = s.unknown;
       const targets: number[] = [];
       for (let i = 0; i < n; i++) {
         if (s.cells[i] === UNKNOWN) targets.push(i);
@@ -654,7 +732,11 @@ class Solver {
           fixed++;
         }
       }
-      if (fixed === 0) return { status: 'stuck', state: null };
+      // Stop when the pass fixed almost nothing: less than 0.5% of the
+      // unknown cells. Productive puzzles drop several percent a pass (and
+      // their passes get cheaper as the grid fills); unproductive ones drop
+      // ~0.4% or less while each pass still costs thousands of trials.
+      if ((unk0 - s.unknown) * 200 < unk0) return { status: 'stuck', state: null };
     }
   }
 
@@ -770,19 +852,33 @@ class Solver {
       // On puzzles where probing is productive, probe at every fourth node:
       // it fixes cells and can finish nodes outright. (On probe-weak
       // puzzles this is skipped and BP branching carries the search.)
-      if (!this.probeWeak && (NODES_PER_PUZZLE - nodeBudget.left) % 4 === 1) {
+      const nodeIdx = NODES_PER_PUZZLE - nodeBudget.left;
+      if (!this.probeWeak && nodeIdx % 4 === 1 && nodeIdx >= this.probeOffUntil) {
         const nodeTrials = { left: Math.min(TRIALS_PER_NODE, trialBudget.left) };
         const before = nodeTrials.left;
+        const unkBefore = s.unknown;
         const pr = this.probe(s, nodeTrials);
         trialBudget.left -= before - nodeTrials.left;
         if (pr.status === 'solved') return pr.state;
         if (pr.status === 'contra') return null;
         if (s.unknown === 0) return s;
+        // Learn from this probe: three consecutive probes that each fixed
+        // fewer than 2 cells pause routine probing for 100 nodes, then it
+        // is re-tested (probes can turn productive deeper in the tree).
+        if (unkBefore - s.unknown < 2) {
+          this.staleProbes++;
+          if (this.staleProbes >= 3) {
+            this.probeOffUntil = nodeIdx + 100;
+            this.staleProbes = 0;
+          }
+        } else {
+          this.staleProbes = 0;
+        }
       }
       // BP-guided cell branch: the most certain unknown cell, likely value
       // first. Beliefs refresh when the grid moved a lot since the last run.
       if (this.bpUnknown < 0 || s.unknown <= this.bpUnknown - 5) {
-        this.runBP(s, 3);
+        this.runBP(s, 2);
       }
       let bpIdx = -1;
       let bpConf = -1;
@@ -919,6 +1015,12 @@ class Solver {
       const pr = this.probe(s0, rootTrials);
       trialBudget.left -= before - rootTrials.left;
       if (pr.status === 'solved' && pr.state) return pr.state;
+      // Probing is 'weak' only when the root probe fixed almost nothing
+      // in absolute terms. A small relative drop at the root does NOT mean
+      // probing is useless inside the search: after branching, probe trials
+      // run on a grid with extra cells fixed and fix far more there, so
+      // search nodes keep their routine probe unless the root probe fixed
+      // fewer than 5 cells outright.
       this.probeWeak = unknownBefore - s0.unknown < 5;
       // Seed belief propagation for branching.
       this.runBP(s0, 25);
